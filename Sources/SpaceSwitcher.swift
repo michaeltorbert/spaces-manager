@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 
 // MARK: - Space switching
@@ -10,10 +11,14 @@ enum SpaceSwitchResult {
     case unavailable
 }
 
-/// Switches spaces by posting synthetic Dock swipe gestures. The direct
-/// `(CGS|SLS)ManagedDisplaySetCurrentSpace` path is intentionally avoided:
-/// on Tahoe it only changes WindowServer bookkeeping and can surface the
-/// target space windows over the current desktop without moving spaces.
+/// Switches spaces with the system's Control-1..9 desktop shortcuts when
+/// configured, then Control-Left/Right for fullscreen spaces or desktops
+/// without a direct shortcut. If those shortcuts don't move to another space,
+/// fall back to a synthetic Dock swipe for systems where that event path is
+/// still supported. The direct `(CGS|SLS)ManagedDisplaySetCurrentSpace` path is
+/// intentionally avoided: on Tahoe it only changes WindowServer bookkeeping and
+/// can surface the target space windows over the current desktop without
+/// moving spaces.
 enum SpaceSwitcher {
     private enum Field {
         static let eventType = CGEventField(rawValue: 55)!
@@ -39,6 +44,13 @@ enum SpaceSwitcher {
         static let ended: Int64 = 4
     }
 
+    private static let leftArrowKey = CGKeyCode(kVK_LeftArrow)
+    private static let rightArrowKey = CGKeyCode(kVK_RightArrow)
+    private static let desktopShortcutKeyCodes: [CGKeyCode] = [
+        CGKeyCode(kVK_ANSI_1), CGKeyCode(kVK_ANSI_2), CGKeyCode(kVK_ANSI_3),
+        CGKeyCode(kVK_ANSI_4), CGKeyCode(kVK_ANSI_5), CGKeyCode(kVK_ANSI_6),
+        CGKeyCode(kVK_ANSI_7), CGKeyCode(kVK_ANSI_8), CGKeyCode(kVK_ANSI_9),
+    ]
     private static let hidTypeDockSwipe: Int64 = 23
     private static let horizontalMotion: Int64 = 1
     private static let swipeVelocity = 400.0
@@ -84,17 +96,107 @@ enum SpaceSwitcher {
         }
 
         let maxAttempts = max(minimumSteps + 3, displaySpaces.count + 2)
-        postSwipeSequence(
-            targetKey: target.key,
-            displayID: target.displayID,
-            maxAttempts: maxAttempts,
-            initialGoRight: goRight)
+        if !target.isFullscreen,
+           target.regularIndex > 0,
+           isDesktopShortcutAvailable(for: target.regularIndex) {
+            postDesktopShortcutSequence(
+                targetKey: target.key,
+                displayID: target.displayID,
+                desktopIndex: target.regularIndex,
+                fallbackGoRight: goRight,
+                maxAttempts: maxAttempts)
+        } else {
+            postSwipeSequence(
+                targetKey: target.key,
+                displayID: target.displayID,
+                maxAttempts: maxAttempts,
+                initialGoRight: goRight)
+        }
         return .switched
+    }
+
+    /// Mission Control's "Switch to Desktop N" shortcuts live at symbolic
+    /// hotkey IDs 118...126 (one per desktop number). Only use the direct
+    /// Control-N event when that exact shortcut is enabled; otherwise fall
+    /// back to stepping with Control-Left/Right.
+    private static func isDesktopShortcutAvailable(for desktopIndex: Int) -> Bool {
+        guard desktopIndex >= 1, desktopIndex <= desktopShortcutKeyCodes.count else {
+            return false
+        }
+        guard let hotkeys = CFPreferencesCopyAppValue(
+            "AppleSymbolicHotKeys" as CFString,
+            "com.apple.symbolichotkeys" as CFString
+        ) as? [String: Any],
+              let entry = hotkeys[String(117 + desktopIndex)] as? [String: Any],
+              (entry["enabled"] as? NSNumber)?.boolValue == true,
+              let value = entry["value"] as? [String: Any],
+              let parameters = value["parameters"] as? [NSNumber],
+              parameters.count >= 3
+        else { return false }
+
+        return parameters[0].intValue == 65535
+            && parameters[1].intValue == Int(desktopShortcutKeyCodes[desktopIndex - 1])
+            && parameters[2].intValue == Int(CGEventFlags.maskControl.rawValue)
     }
 
     static func requestAccessibilityPermission() {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    private static func postDesktopShortcutSequence(targetKey: String,
+                                                    displayID: String,
+                                                    desktopIndex: Int,
+                                                    fallbackGoRight: Bool,
+                                                    maxAttempts: Int) {
+        cancelPendingSwipeSequence()
+        swipeSequenceID += 1
+        let sequenceID = swipeSequenceID
+        postDesktopShortcut(desktopIndex)
+        waitForDesktopShortcut(
+            sequenceID: sequenceID,
+            targetKey: targetKey,
+            displayID: displayID,
+            fallbackGoRight: fallbackGoRight,
+            maxAttempts: maxAttempts,
+            startedAt: Date())
+    }
+
+    private static func waitForDesktopShortcut(sequenceID: Int,
+                                               targetKey: String,
+                                               displayID: String,
+                                               fallbackGoRight: Bool,
+                                               maxAttempts: Int,
+                                               startedAt: Date) {
+        scheduleSwipeWork(after: settlePollInterval) {
+            guard sequenceID == swipeSequenceID else { return }
+
+            let snapshot = SpacesProvider.snapshot()
+            let currentKey = snapshot.currentKeysByDisplay[displayID]
+                ?? snapshot.activeKey
+            if currentKey == targetKey {
+                finishSwipeSequence(sequenceID: sequenceID)
+                return
+            }
+
+            if Date().timeIntervalSince(startedAt) >= settleTimeout {
+                advanceSwipeSequence(
+                    sequenceID: sequenceID,
+                    targetKey: targetKey,
+                    displayID: displayID,
+                    attemptsRemaining: maxAttempts,
+                    fallbackGoRight: fallbackGoRight)
+                return
+            }
+
+            waitForDesktopShortcut(
+                sequenceID: sequenceID,
+                targetKey: targetKey,
+                displayID: displayID,
+                fallbackGoRight: fallbackGoRight,
+                maxAttempts: maxAttempts,
+                startedAt: startedAt)
+        }
     }
 
     private static func postSwipeSequence(targetKey: String,
@@ -145,7 +247,7 @@ enum SpaceSwitcher {
             goRight = fallbackGoRight
         }
 
-        postSwipeGesture(goRight: goRight)
+        postSpaceSwitchShortcut(goRight: goRight)
         waitForSpaceTransition(
             sequenceID: sequenceID,
             previousKey: currentKey,
@@ -153,6 +255,7 @@ enum SpaceSwitcher {
             displayID: displayID,
             attemptsRemaining: attemptsRemaining - 1,
             fallbackGoRight: goRight,
+            didTryGestureFallback: false,
             startedAt: Date())
     }
 
@@ -162,6 +265,7 @@ enum SpaceSwitcher {
                                                displayID: String,
                                                attemptsRemaining: Int,
                                                fallbackGoRight: Bool,
+                                               didTryGestureFallback: Bool,
                                                startedAt: Date) {
         scheduleSwipeWork(after: settlePollInterval) {
             guard sequenceID == swipeSequenceID else { return }
@@ -187,6 +291,19 @@ enum SpaceSwitcher {
             }
 
             if Date().timeIntervalSince(startedAt) >= settleTimeout {
+                if !didTryGestureFallback {
+                    postSwipeGesture(goRight: fallbackGoRight)
+                    waitForSpaceTransition(
+                        sequenceID: sequenceID,
+                        previousKey: previousKey,
+                        targetKey: targetKey,
+                        displayID: displayID,
+                        attemptsRemaining: attemptsRemaining,
+                        fallbackGoRight: fallbackGoRight,
+                        didTryGestureFallback: true,
+                        startedAt: Date())
+                    return
+                }
                 scheduleSwipeWork(after: droppedSwipeRetryDelay) {
                     advanceSwipeSequence(
                         sequenceID: sequenceID,
@@ -205,8 +322,38 @@ enum SpaceSwitcher {
                 displayID: displayID,
                 attemptsRemaining: attemptsRemaining,
                 fallbackGoRight: fallbackGoRight,
+                didTryGestureFallback: didTryGestureFallback,
                 startedAt: startedAt)
         }
+    }
+
+    private static func postSpaceSwitchShortcut(goRight: Bool) {
+        let keyCode = goRight ? rightArrowKey : leftArrowKey
+        // Mission Control's default space shortcuts are stored with both the
+        // Control and SecondaryFn modifier bits (arrow keys carry the Fn flag).
+        postModifiedKey(keyCode, flags: [.maskControl, .maskSecondaryFn])
+    }
+
+    private static func postDesktopShortcut(_ desktopIndex: Int) {
+        guard desktopIndex >= 1, desktopIndex <= desktopShortcutKeyCodes.count else {
+            return
+        }
+        postModifiedKey(desktopShortcutKeyCodes[desktopIndex - 1], flags: .maskControl)
+    }
+
+    private static func postModifiedKey(_ keyCode: CGKeyCode, flags: CGEventFlags) {
+        guard let keyDown = CGEvent(keyboardEventSource: nil,
+                                    virtualKey: keyCode,
+                                    keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: nil,
+                                  virtualKey: keyCode,
+                                  keyDown: false)
+        else { return }
+
+        keyDown.flags = flags
+        keyUp.flags = flags
+        keyDown.post(tap: .cgSessionEventTap)
+        keyUp.post(tap: .cgSessionEventTap)
     }
 
     private static func scheduleSwipeWork(after delay: TimeInterval,
