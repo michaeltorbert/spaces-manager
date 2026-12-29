@@ -17,7 +17,7 @@ Built and tested on **macOS Tahoe 26.3.1, Apple Silicon (M4)**. Older macOS vers
   age. If Screen Recording permission is unavailable, SpacesManager falls back
   to the existing app/display icons and shows **Enable Space Thumbnails…** in
   the menu.
-- **Click a space row** to switch to it. The first switch prompts for Accessibility permission so SpacesManager can send the same Dock swipe event as a trackpad space switch. Full-screen app spaces appear in the menu and can be targeted too.
+- **Click a space row** to switch to it. The first switch prompts for Accessibility permission so SpacesManager can send the system's Control-1…9 Mission Control shortcut for regular desktops when configured, or Control-Left/Right for full-screen spaces and unconfigured desktops. If those shortcuts do not switch spaces, it falls back to a synthetic Dock swipe on macOS versions that still support it. Full-screen app spaces appear in the menu and can be targeted too.
 - **Hover a normal desktop space row** for quick buttons to rename or delete the space. Delete asks for confirmation first.
 - **Brief HUD** fades in at the top of the screen on every space switch, showing the name.
 - **Rename Current Space…** quick action in the menu.
@@ -133,7 +133,7 @@ Probed against macOS 26.3.1 (Tahoe) on Apple Silicon, here's what I found:
 
 | Symbol | Was used for | Workaround |
 |---|---|---|
-| `CGSManagedDisplaySetCurrentSpace` / `SLSManagedDisplaySetCurrentSpace` | direct row-click switching | symbol still exists, but on Tahoe it only changes WindowServer bookkeeping and surfaces target-space windows over the current desktop. SpacesManager uses Accessibility-gated synthetic Dock swipe gestures instead. |
+| `CGSManagedDisplaySetCurrentSpace` / `SLSManagedDisplaySetCurrentSpace` | direct row-click switching | symbol still exists, but on Tahoe it only changes WindowServer bookkeeping and surfaces target-space windows over the current desktop. SpacesManager uses Accessibility-gated Control-1…9 shortcuts for regular desktops (when configured) and Control-Left/Right otherwise, with a synthetic Dock swipe fallback. |
 | `SLSMoveWindowsToManagedSpace`, `SLSAddWindowsToSpaces` / `SLSRemoveWindowsFromSpaces`, `SLSSpaceSetCompatID` + `SLSSetWindowListWorkspace` | green-arrow "move frontmost window here" row action | symbols resolve and diagnostics can move caller-owned windows, but macOS 26.5 silently no-ops when SpacesManager tries to move another app's window. SpacesManager therefore removes this user-facing action instead of presenting a broken control. |
 
 ### Removed / missing on Tahoe
